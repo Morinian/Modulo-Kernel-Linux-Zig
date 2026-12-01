@@ -1,9 +1,22 @@
+# Objetos e artefatos de kernel
 *.o
 *.ko
 *.mod
 *.mod.c
 *.cmd
+*.symvers
 Module.symvers
 modules.order
 .tmp_versions/
-zigcalc
+*.order
+
+# Executável e caches Zig
+/zigcalc
+/.zig-cache/
+/zig-cache/
+/.cache/
+*.o.tmp
+
+# Evidências coletadas na máquina de teste (insira seletivamente se exigido)
+/docs/evidencias/*.log
+/docs/evidencias/*.txt

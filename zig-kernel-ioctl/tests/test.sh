@@ -1,93 +1,122 @@
 #!/bin/sh
-set -e
+# Testes de integracao; executar dentro de VM controlada como root.
+set -eu
+
+cd "$(dirname "$0")/.."
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Execute como root: su -c './tests/test.sh'"
+    echo 'Erro: execute como root: su -c "./tests/test.sh"' >&2
+    exit 1
+fi
+if [ ! -f kernel/zigcalc.ko ] || [ ! -x ./zigcalc ]; then
+    echo 'Erro: execute make antes dos testes.' >&2
+    exit 1
+fi
+if lsmod | grep -q '^zigcalc '; then
+    echo 'Erro: modulo zigcalc ja carregado; descarregue antes do teste.' >&2
     exit 1
 fi
 
-echo "=== 1. Carregando modulo kernel/zigcalc.ko ==="
-rmmod zigcalc 2>/dev/null || true
-insmod kernel/zigcalc.ko
+pasta_temporaria=$(mktemp -d)
+modulo_carregado=0
+limpar() {
+    if [ "$modulo_carregado" -eq 1 ]; then
+        rmmod zigcalc || true
+    fi
+    rm -rf "$pasta_temporaria"
+}
+trap limpar EXIT HUP INT TERM
 
-echo "=== 2. Verificando lsmod e /dev/zigcalc ==="
-lsmod | grep zigcalc
-sleep 0.2
-ls -l /dev/zigcalc
-
-echo "=== 3. Operacoes basicas ==="
-[ "$(./zigcalc soma 10 20)" = "Resultado: 30" ] && echo "[OK] soma 10 20 -> 30"
-[ "$(./zigcalc sub 50 15)" = "Resultado: 35" ] && echo "[OK] sub 50 15 -> 35"
-[ "$(./zigcalc mult 7 8)" = "Resultado: 56" ] && echo "[OK] mult 7 8 -> 56"
-[ "$(./zigcalc div 100 4)" = "Resultado: 25" ] && echo "[OK] div 100 4 -> 25"
-[ "$(./zigcalc soma -15 5)" = "Resultado: -10" ] && echo "[OK] soma -15 5 -> -10"
-
-echo "=== 4. Tratamento de erros (-EDOM, -ERANGE, -ENOTTY, -EFAULT) ==="
-if ./zigcalc div 10 0 2>/tmp/err.txt; then
-    echo "[FALHA] Divisao por zero deveria falhar"
-    exit 1
-fi
-echo "[OK] Divisao por zero (-EDOM): $(cat /tmp/err.txt)"
-
-if ./zigcalc soma 2147483647 1 2>/tmp/err.txt; then
-    echo "[FALHA] Overflow na soma deveria falhar"
-    exit 1
-fi
-echo "[OK] Overflow soma (-ERANGE): $(cat /tmp/err.txt)"
-
-if ./zigcalc sub -2147483648 1 2>/tmp/err.txt; then
-    echo "[FALHA] Overflow na subtracao deveria falhar"
-    exit 1
-fi
-echo "[OK] Overflow sub (-ERANGE): $(cat /tmp/err.txt)"
-
-if ./zigcalc mult 100000 100000 2>/tmp/err.txt; then
-    echo "[FALHA] Overflow na multiplicacao deveria falhar"
-    exit 1
-fi
-echo "[OK] Overflow mult (-ERANGE): $(cat /tmp/err.txt)"
-
-if ./zigcalc div -2147483648 -1 2>/tmp/err.txt; then
-    echo "[FALHA] Overflow minInt/-1 deveria falhar"
-    exit 1
-fi
-echo "[OK] Overflow div minInt/-1 (-ERANGE): $(cat /tmp/err.txt)"
-
-if ./zigcalc --test-enotty 2>/tmp/err.txt; then
-    echo "[FALHA] Comando desconhecido deveria falhar"
-    exit 1
-fi
-echo "[OK] Comando desconhecido (-ENOTTY): $(cat /tmp/err.txt)"
-
-if ./zigcalc --test-efault 2>/tmp/err.txt; then
-    echo "[FALHA] Ponteiro invalido deveria falhar"
-    exit 1
-fi
-echo "[OK] Ponteiro invalido (-EFAULT): $(cat /tmp/err.txt)"
-
-echo "=== 5. Execucao simultanea de 20 clientes ==="
-rm -f /tmp/conc_*.out
-i=1
-while [ "$i" -le 20 ]; do
-    ./zigcalc soma "$i" 100 > "/tmp/conc_${i}.out" &
-    i=$((i + 1))
-done
-wait
-
-i=1
-while [ "$i" -le 20 ]; do
-    esperado="Resultado: $((i + 100))"
-    obtido=$(cat "/tmp/conc_${i}.out")
-    if [ "$obtido" != "$esperado" ]; then
-        echo "[FALHA] Concorrencia iteracao $i: esperado '$esperado', obtido '$obtido'"
+verificar_resultado() {
+    esperado=$1
+    shift
+    obtido=$("$@")
+    if [ "$obtido" != "Resultado: $esperado" ]; then
+        echo "[FALHA] $*: esperado 'Resultado: $esperado', recebido '$obtido'" >&2
         exit 1
     fi
-    i=$((i + 1))
-done
-rm -f /tmp/conc_*.out /tmp/err.txt
-echo "[OK] 20 clientes simultaneos validados sem race condition"
+    echo "[OK] $* -> $esperado"
+}
 
-echo "=== 6. Descarregando modulo e verificando dmesg ==="
+verificar_erro() {
+    esperado=$1
+    shift
+    if "$@" >"$pasta_temporaria/saida" 2>"$pasta_temporaria/erro"; then
+        echo "[FALHA] $*: deveria retornar erro $esperado" >&2
+        exit 1
+    fi
+    if ! grep -Fq "$esperado" "$pasta_temporaria/erro"; then
+        echo "[FALHA] $*: esperado $esperado; erro real: $(cat "$pasta_temporaria/erro")" >&2
+        exit 1
+    fi
+    echo "[OK] $* -> $esperado"
+}
+
+echo '=== 1. Insmod, lsmod e criacao do dispositivo ==='
+insmod kernel/zigcalc.ko
+modulo_carregado=1
+lsmod | grep '^zigcalc '
+contador=0
+while [ ! -c /dev/zigcalc ] && [ "$contador" -lt 6 ]; do
+    sleep 1
+    contador=$((contador + 1))
+done
+if [ ! -c /dev/zigcalc ]; then
+    echo '[FALHA] /dev/zigcalc nao apareceu; confira mdev/udev.' >&2
+    exit 1
+fi
+ls -l /dev/zigcalc
+
+echo '=== 2. Operacoes ==='
+verificar_resultado 30 ./zigcalc soma 10 20
+verificar_resultado 35 ./zigcalc sub 50 15
+verificar_resultado 56 ./zigcalc mult 7 8
+verificar_resultado 25 ./zigcalc div 100 4
+verificar_resultado -10 ./zigcalc soma -15 5
+verificar_resultado -2147483648 ./zigcalc soma -2147483648 0
+
+echo '=== 3. Erros e argumentos ==='
+verificar_erro EDOM ./zigcalc div 10 0
+verificar_erro ERANGE ./zigcalc soma 2147483647 1
+verificar_erro ERANGE ./zigcalc sub -2147483648 1
+verificar_erro ERANGE ./zigcalc mult 100000 100000
+verificar_erro ERANGE ./zigcalc div -2147483648 -1
+verificar_erro ENOTTY ./zigcalc --test-enotty
+verificar_erro EFAULT ./zigcalc --test-efault
+verificar_erro 'operando a invalido' ./zigcalc soma xyz 2
+verificar_erro 'operacao desconhecida' ./zigcalc potencia 1 2
+verificar_erro 'Uso:' ./zigcalc soma 1
+
+echo '=== 4. Vinte clientes simultaneos ==='
+indice=1
+while [ "$indice" -le 20 ]; do
+    ./zigcalc soma "$indice" 100 > "$pasta_temporaria/conc_$indice" &
+    indice=$((indice + 1))
+done
+wait
+indice=1
+while [ "$indice" -le 20 ]; do
+    esperado="Resultado: $((indice + 100))"
+    obtido=$(cat "$pasta_temporaria/conc_$indice")
+    if [ "$obtido" != "$esperado" ]; then
+        echo "[FALHA] concorrencia $indice" >&2
+        exit 1
+    fi
+    indice=$((indice + 1))
+done
+echo '[OK] Vinte resultados corretos em execucao concorrente'
+
+echo '=== 5. Remocao e log do kernel ==='
 rmmod zigcalc
-dmesg | tail -n 10
-echo "=== TODOS OS TESTES CONCLUIDOS COM SUCESSO ==="
+modulo_carregado=0
+if lsmod | grep -q '^zigcalc '; then
+    echo '[FALHA] modulo ainda carregado.' >&2
+    exit 1
+fi
+if dmesg | tail -n 80 | grep -q 'zigcalc: modulo descarregado'; then
+    echo '[OK] modulo descarregado e mensagem encontrada em dmesg'
+else
+    echo '[AVISO] mensagem de descarregamento nao encontrada em dmesg'
+fi
+
+echo '=== TODOS OS TESTES DE INTEGRACAO PASSARAM ==='

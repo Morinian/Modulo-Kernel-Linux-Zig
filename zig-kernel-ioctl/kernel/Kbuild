@@ -1,6 +1,13 @@
+# Modulo composto: ponte C + objeto de calculo compilado em Zig.
 obj-m += zigcalc.o
 zigcalc-y := zigcalc_glue.o zigcalc_core.o
 
-$(obj)/zigcalc_core.o: $(src)/zigcalc.zig
-	zig build-obj $< -target x86_64-freestanding-none -mcpu=x86_64-mmx-sse-sse2-avx-avx2 -mcmodel=kernel -fno-stack-check -fno-unwind-tables -fsingle-threaded -O ReleaseSmall -femit-bin=$@
-	@echo "cmd_$@ := zig build-obj" > $(dir $@).$(notdir $@).cmd
+# Kbuild controla dependencias e .cmd: nao gerar o arquivo .cmd manualmente.
+# Escopo atual: arquitetura x86_64 (outra arquitetura exige flags Zig próprias).
+targets += zigcalc_core.o
+
+quiet_cmd_zigobj = ZIG     $@
+      cmd_zigobj = $(ZIG) build-obj $< -target x86_64-freestanding-none -mcpu=x86_64 -mcmodel=kernel -mno-red-zone -fno-stack-check -fno-unwind-tables -fsingle-threaded -O ReleaseSmall -femit-bin=$@
+
+$(obj)/zigcalc_core.o: $(src)/zigcalc.zig FORCE
+	$(call if_changed,zigobj)
